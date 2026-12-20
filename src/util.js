@@ -36,6 +36,11 @@ function request(urlStr, opts = {}) {
     try { u = new URL(urlStr); } catch (e) {
       return resolve({ ok: false, error: 'BAD_URL:' + urlStr });
     }
+    const signal = opts.signal;
+    if (signal && signal.aborted) {
+      return resolve({ ok: false, error: 'ABORTED' });
+    }
+
     const mod = u.protocol === 'https:' ? https : http;
     const method = opts.method || 'GET';
     const headers = Object.assign({
@@ -56,6 +61,20 @@ function request(urlStr, opts = {}) {
       headers['Content-Length'] = Buffer.byteLength(body);
     }
 
+    let settled = false;
+    const onAbort = () => {
+      try { req.destroy(); } catch (_) {}
+      done({ ok: false, error: 'ABORTED' });
+    };
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+      }
+      resolve(result);
+    };
+
     const req = mod.request({
       hostname: u.hostname,
       port: u.port || (u.protocol === 'https:' ? 443 : 80),
@@ -66,6 +85,7 @@ function request(urlStr, opts = {}) {
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
+      res.on('error', (e) => done({ ok: false, error: e.code || e.message }));
       res.on('end', () => {
         let raw = Buffer.concat(chunks);
         // 手工 gzip 解压
@@ -77,7 +97,7 @@ function request(urlStr, opts = {}) {
         const text = decode(raw, res.headers['content-type']);
         let json = null;
         try { json = JSON.parse(text.trim()); } catch (_) {}
-        resolve({
+        done({
           ok: true,
           status: res.statusCode,
           headers: res.headers,
@@ -87,8 +107,10 @@ function request(urlStr, opts = {}) {
         });
       });
     });
-    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'TIMEOUT' }); });
-    req.on('error', (e) => resolve({ ok: false, error: e.code || e.message }));
+
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    req.on('timeout', () => { req.destroy(); done({ ok: false, error: 'TIMEOUT' }); });
+    req.on('error', (e) => done({ ok: false, error: e.code || e.message }));
     if (body) req.write(body);
     req.end();
   });

@@ -40,8 +40,19 @@ function writeLock(p, pid, started) {
   try { fs.writeFileSync(p, JSON.stringify({ pid, started }), 'utf8'); return true; } catch (_) { return false; }
 }
 
-function clearLock(p) {
-  try { fs.unlinkSync(p); return true; } catch (_) { return false; }
+function clearLock(p, expectedPid) {
+  try {
+    if (expectedPid !== undefined && expectedPid !== null) {
+      const cur = readLock(p);
+      if (cur && cur.pid && Number(cur.pid) !== Number(expectedPid)) {
+        return false;
+      }
+    }
+    fs.unlinkSync(p);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function execGbk(cmd) {

@@ -35,7 +35,7 @@ class DrcomClient {
   }
 
   base(port) {
-    return `http://${this.host}${port ? ':' + port : ''}`;
+    return `http://${this.host}${port && Number(port) !== 80 ? ':' + port : ''}`;
   }
 
   /** 组装完整账号（带运营商后缀） */
@@ -50,12 +50,12 @@ class DrcomClient {
 
   /** 查询在线状态。返回 { online:boolean, uid, raw } */
   async getStatus() {
-    const url = `${this.base()}/drcom/chkstatus?callback=dr1&_=${Date.now()}`;
+    const url = `${this.base(this.legacyPort)}/drcom/chkstatus?callback=dr1&_=${Date.now()}`;
     const r = await request(url, { timeout: 5000 });
     if (!r.ok) return { online: false, error: r.error, raw: null };
     const j = jsonp(r.text);
     if (!j) return { online: false, error: 'BAD_JSONP', raw: r.text.slice(0, 120) };
-    return { online: j.result === 1, uid: j.uid || '', raw: j };
+    return { online: j.result === 1 || j.result === '1', uid: j.uid || '', raw: j };
   }
 
   /** 登录。返回 { ok, already, msg, ret_code, raw } */
@@ -81,7 +81,7 @@ class DrcomClient {
       'lang=zh',
     ].join('&');
     const url = `${this.base(this.eportalPort)}/eportal/?c=Portal&a=login&${common}`;
-    this.log.debug('login -> ' + url.replace(encodeURIComponent(pass), '***'));
+    this.log.debug('login -> ' + url.replace(/user_password=[^&]*/, 'user_password=***'));
 
     const r = await request(url, { timeout: 8000 });
     if (!r.ok) return { ok: false, msg: '网络请求失败: ' + r.error };

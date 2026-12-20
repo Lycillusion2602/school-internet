@@ -12,7 +12,10 @@
     "logout": "node src/cli.js logout",
     "once": "node src/cli.js once",
     "daemon": "node src/cli.js daemon",
-    "ip": "node src/cli.js ip"
+    "stop": "node src/cli.js stop",
+    "ip": "node src/cli.js ip",
+    "diagnose": "node tools/diagnose.js",
+    "test": "node tools/test-instance.js && node tools/test-guardian.js"
   },
   "engines": {
     "node": ">=16"

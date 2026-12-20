@@ -8,6 +8,7 @@
  *   node src/cli.js logout    登出
  *   node src/cli.js once      检测+按需登录（跑一次，适合放任务计划）
  *   node src/cli.js daemon    常驻守护（掉线自动重连 + 休眠唤醒恢复）
+ *   node src/cli.js stop      停止正在运行的守护进程
  *   node src/cli.js ip        显示识别到的本机 IP
  */
 const fs = require('fs');
@@ -19,6 +20,16 @@ const { createLogger, pruneLogs } = require('./util');
 const inst = require('./instance');
 
 const ROOT = path.resolve(__dirname, '..');
+let activeLogger = null;
+let activeCleanup = null;
+
+function logDirOf(cfg) {
+  return path.resolve(ROOT, (cfg.log && cfg.log.dir) || './logs');
+}
+
+function maxDaysOf(cfg) {
+  return (cfg.log && cfg.log.maxDays) || 14;
+}
 
 function loadConfig() {
   const p = path.join(ROOT, 'config.json');
@@ -30,9 +41,9 @@ function loadConfig() {
 }
 
 function makeLogger(cfg) {
-  const dir = path.resolve(ROOT, (cfg.log && cfg.log.dir) || './logs');
+  const dir = logDirOf(cfg);
   const logger = createLogger(dir);
-  try { pruneLogs(dir, (cfg.log && cfg.log.maxDays) || 14); } catch (_) {}
+  try { pruneLogs(dir, maxDaysOf(cfg)); } catch (_) {}
   return logger;
 }
 
@@ -54,6 +65,7 @@ async function main() {
   const cmd = (process.argv[2] || 'status').toLowerCase();
   const cfg = loadConfig();
   const logger = makeLogger(cfg);
+  activeLogger = logger;
   const client = new DrcomClient(cfg, logger);
 
   switch (cmd) {
@@ -94,6 +106,25 @@ async function main() {
       process.exitCode = ok ? 0 : 1;
       break;
     }
+    case 'stop': {
+      const lockPath = inst.lockPath(ROOT);
+      const existing = readLock(lockPath);
+      const verdict = inst.evaluate(existing, { staleMs: staleMsFor(cfg), root: ROOT });
+      if (!verdict.hold) {
+        if (existing) inst.clearLock(lockPath, existing.pid);
+        console.log(`ℹ️  没有正在运行的守护进程（${verdict.why}）。`);
+        break;
+      }
+      try {
+        process.kill(verdict.pid);
+        inst.clearLock(lockPath, verdict.pid);
+        console.log(`✅ 已停止守护进程 PID=${verdict.pid}`);
+      } catch (e) {
+        console.error(`❌ 停止 PID=${verdict.pid} 失败: ${e.message}`);
+        process.exitCode = 1;
+      }
+      break;
+    }
     case 'daemon': {
       // 单实例锁：防止开机自启与手动启动同时拉起多个守护进程。
       // 判活规则见 src/instance.js —— 锁新鲜只是必要条件之一，还必须确认锁里的 PID
@@ -105,14 +136,14 @@ async function main() {
       if (verdict.hold) {
         console.log(`⚠️  已有守护进程在运行（${verdict.why}），本次不再重复启动。`);
         if (verdict.note) console.log('   ⚠️  ' + verdict.note);
-        console.log(`   要重启：先 taskkill /F /PID ${verdict.pid} 再 schtasks /run /tn SchoolNet-AutoAuth。`);
+        console.log(`   要重启：先运行 node src/cli.js stop（或 taskkill /F /PID ${verdict.pid}），再 schtasks /run /tn SchoolNet-AutoAuth。`);
         console.log('   （schtasks /end 停不掉它——只解除任务跟踪，node 进程照跑；硬杀残留的锁会被新判定识别并接管）');
         process.exitCode = 3;
         break;
       }
       if (existing) console.log(`[..] 锁存在但占用无效（${verdict.why}），接管启动。`);
 
-      fs.mkdirSync(path.join(ROOT, 'logs'), { recursive: true });
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
       // started 只记一次真正的启动时刻；心跳反复重写只会刷新文件 mtime
       const startedAt = Date.now();
       const writeLock = () => inst.writeLock(lockPath, process.pid, startedAt);
@@ -123,8 +154,15 @@ async function main() {
       const heartbeat = setInterval(writeLock, Math.max(10000, intervalSec * 500));
       heartbeat.unref && heartbeat.unref();
 
-      const g = new Guardian(cfg, logger);
-      const cleanup = () => { try { clearInterval(heartbeat); inst.clearLock(lockPath); } catch (_) {} };
+      const logDir = logDirOf(cfg);
+      const maxDays = maxDaysOf(cfg);
+      const g = new Guardian(cfg, logger, {
+        onDailyTick: () => { try { pruneLogs(logDir, maxDays); } catch (_) {} },
+      });
+      const cleanup = () => {
+        try { clearInterval(heartbeat); inst.clearLock(lockPath, process.pid); } catch (_) {}
+      };
+      activeCleanup = cleanup;
       const shutdown = () => { logger.info('收到退出信号'); g.stop(); cleanup(); process.exit(0); };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
@@ -135,20 +173,34 @@ async function main() {
     }
     default:
       console.log('未知命令: ' + cmd);
-      console.log('可用: status | login | logout | once | daemon | ip');
+      console.log('可用: status | login | logout | once | daemon | stop | ip');
       process.exitCode = 64;
   }
 }
 
 main().catch((e) => {
-  console.error('运行出错:', e && e.stack || e);
+  const msg = '运行出错: ' + (e && e.stack || e);
+  if (activeLogger) activeLogger.error(msg);
+  else console.error(msg);
+  if (activeCleanup) activeCleanup();
   process.exit(1);
 });
 
-// 兜底：未捕获异常/未处理 Promise 也写日志，避免后台静默崩溃无从排查
+// 兜底：未捕获异常/未处理 Promise 写入日志文件（无窗口启动器下 stdout/stderr 不可见），
+// 遇到 uncaughtException 主动清理并退出，交由计划任务的 RestartCount 自动重启，避免假死。
 process.on('uncaughtException', (e) => {
-  try { console.error('[FATAL] uncaughtException:', e && e.stack || e); } catch (_) {}
+  const msg = '[FATAL] uncaughtException: ' + (e && e.stack || e);
+  try {
+    if (activeLogger) activeLogger.error(msg);
+    else console.error(msg);
+  } catch (_) {}
+  if (activeCleanup) activeCleanup();
+  process.exit(1);
 });
 process.on('unhandledRejection', (e) => {
-  try { console.error('[FATAL] unhandledRejection:', e && e.stack || e); } catch (_) {}
+  const msg = '[FATAL] unhandledRejection: ' + (e && e.stack || e);
+  try {
+    if (activeLogger) activeLogger.error(msg);
+    else console.error(msg);
+  } catch (_) {}
 });
